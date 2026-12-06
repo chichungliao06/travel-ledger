@@ -200,7 +200,7 @@ select.inp{-webkit-appearance:none;appearance:none;text-align:center;font-family
 'use strict';
 /* ===== 設定 ===== */
 const API = 'https://script.google.com/macros/s/AKfycbyO9KSUqwLD1rcg4puUQQRIkYBJr52Np5U8CmDv6ipuSL6JLhefoAZBXOS1xmF9bLeP/exec';
-const APP_VERSION = '1.1.1';
+const APP_VERSION = '1.2.0';
 const SYNC_MS = 30000;
 
 /* ===== 本機儲存 ===== */
@@ -477,7 +477,7 @@ const splitLabel = r => ({ all: '全團均分', some: (r.some || []).length + '�
 
 function rowHTML(r) {
   const a = r.amount === '' || r.amount == null;
-  const tags = (isPending(r) ? '<em class="tag warn">待確認</em>' : '') + (r._err ? '<em class="tag warn">上傳失敗</em>' : r._pending ? '<em class="tag up">待上傳</em>' : '') + (r.photoId || r._localPhoto ? '<em class="tag">收據</em>' : '');
+  const tags = (isPending(r) ? '<em class="tag warn">待確認</em>' : '') + (r._err ? '<em class="tag warn">上傳失敗</em>' : r._pending ? '<em class="tag up">待上傳</em>' : '') + (r.photoId || r._localPhoto ? '<em class="tag">收據</em>' : '') + (r.split === 'none' ? '<em class="tag">🔒個人</em>' : '');
   return `<button class="row" data-act="edit" data-v="${esc(r.id)}"><span class="ric" aria-hidden="true">${cat(r.cat).icon}</span>
   <span class="rmid"><span class="rt">${esc(r.item || '待補')}${tags}</span>
   <span class="rs">${r.time ? esc(r.time) + '・' : ''}${esc(member(r.payer).name)} 付・${esc(payLabel(r))}・${splitLabel(r)}</span></span>
@@ -485,12 +485,12 @@ function rowHTML(r) {
 }
 
 function vHome() {
-  const tot = recs().reduce((s, r) => s + toTWD(num(r.amount), r.currency), 0);
+  const tot = recs().filter(r => r.split !== 'none').reduce((s, r) => s + toTWD(num(r.amount), r.currency), 0);
   const st = settle(), mine = st.bal[auth.me] ? st.bal[auth.me].owe * D.trip.rate : 0;
   const pend = recs().filter(isPending).length;
   const list = sorted().slice(0, 6);
   return `<section class="summary">
-  <div><div class="lbl">全團總花費</div><div class="big num">${fmt(tot, 'TWD')}</div>
+  <div><div class="lbl">全團共同花費（不含個人）</div><div class="big num">${fmt(tot, 'TWD')}</div>
   <div class="sub num">≈ ${fmt(tot / D.trip.rate, D.trip.currency)}・匯率 1 ${esc(D.trip.currency)} = ${D.trip.rate} TWD</div></div>
   <div class="sum-row"><div><span class="lbl">我分攤</span><span class="num mid">${fmt(mine, 'TWD')}</span></div>
   <div><span class="lbl">筆數</span><span class="num mid">${recs().length}</span></div>
@@ -713,6 +713,7 @@ function renderForm() {
     } else cardRow = `<div class="note">${isAdmin(F.payer) && !unlocked() ? '卡別由持卡人自己選' : '記為「信用卡」'}</div>`;
   }
   let split = '';
+  if (F.split === 'none') split = '<div class="note">🔒 個人消費只有付款人和記帳的人看得到，其他團員（含管理員）都看不到</div>';
   if (F.split === 'some') split = `<div class="note">點選要分攤的人，金額由他們平均分攤${F.some.length ? `（${F.some.length} 人，每人約 ${fmt(Math.floor(num(F.amount) / F.some.length), F.currency)}）` : ''}</div><div class="chips">${active().map(m => `<button class="chip ${F.some.includes(m.id) ? 'on' : ''}" data-act="f-mem" data-v="${m.id}">${esc(m.name)}</button>`).join('')}</div>`;
   if (F.split === 'custom') { const sel = active().filter(m => F.customSel.includes(m.id));
     split = `<div class="chips">${active().map(m => `<button class="chip ${F.customSel.includes(m.id) ? 'on' : ''}" data-act="f-cu" data-v="${m.id}">${esc(m.name)}</button>`).join('')}</div>
@@ -983,7 +984,7 @@ function renderImport() {
   const have = c => D.cards.some(x => x.owner === C.map[c.owner] && x.name === c.name);
   $('#sheet').innerHTML = `<div class="sh-in">
   <div class="sh-top"><button class="link" data-act="cancel">取消</button><h2>匯入建議卡片</h2><span style="width:40px"></span></div>
-  <div class="info">依 ${esc(PRESET.version)} 整理的日本回饋規則。匯入後可以在「卡片」頁逐張修改。已經有同名卡片的會自動跳過。</div>
+  <div class="info">依 ${esc(PRESET.version)}的日本回饋規則。匯入後可以在「卡片」頁逐張修改。已經有同名卡片的會自動跳過。</div>
   ${PRESET.owners.map(o => `<div class="field"><h3 class="h" style="margin:0">「${esc(o.name)}」的卡要給</h3><div class="chips">${admins.map(m => `<button class="chip sm ${C.map[o.key] === m.id ? 'on' : ''}" data-act="imp-owner" data-v="${o.key}" data-k="${m.id}">${esc(m.name)}</button>`).join('')}</div></div>`).join('')}
   ${PRESET.owners.map(o => `<section class="list">${PRESET.cards.map((c, i) => c.owner !== o.key ? '' : `<label class="row" style="grid-template-columns:28px minmax(0,1fr)"><input type="checkbox" id="imp${i}" ${C.pick[i] ? 'checked' : ''} ${have(c) ? 'disabled' : ''} style="width:20px;height:20px">
     <span class="rmid"><span class="rt">${esc(c.name)}${have(c) ? '<em class="tag">已有</em>' : ''}</span><span class="rs">基本 ${c.base}%${c.rules.map(r => `・${esc(r.name)} ${r.rate}%`).join('')}</span></span></label>`).join('')}</section>`).join('')}

@@ -11,6 +11,7 @@
 <meta name="apple-mobile-web-app-title" content="旅途記帳本">
 <meta name="format-detection" content="telephone=no">
 <link rel="manifest" href="manifest.webmanifest">
+<script src="config.js"></script>
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" href="icon-192.png">
 <style>
@@ -183,7 +184,7 @@ select.inp{-webkit-appearance:none;appearance:none;text-align:center;font-family
 <body>
 <div id="app" hidden>
   <header class="top">
-    <div style="min-width:0"><div class="trip" id="tripName"></div><div class="who" id="whoLine"></div></div>
+    <button data-act="to-trips" style="min-width:0;background:none;border:0;padding:0;text-align:left"><div class="trip" id="tripName"></div><div class="who" id="whoLine"></div></button>
     <button class="status" id="status" data-act="sync-now"><i></i><span></span></button>
   </header>
   <main id="main"></main>
@@ -199,8 +200,11 @@ select.inp{-webkit-appearance:none;appearance:none;text-align:center;font-family
 <script>
 'use strict';
 /* ===== 設定 ===== */
-const API = 'https://script.google.com/macros/s/AKfycbyO9KSUqwLD1rcg4puUQQRIkYBJr52Np5U8CmDv6ipuSL6JLhefoAZBXOS1xmF9bLeP/exec';
-const APP_VERSION = '1.3.1';
+const CFG = window.TL_CONFIG || {};
+const HUB = CFG.hub || '';            // 公版（帳號、旅程目錄）的網址，寫在 config.js
+// 舊版（單一旅程）的網址：只用來把舊手機上還沒上傳的紀錄搬到東京這趟
+const LEGACY_API = 'https://script.google.com/macros/s/AKfycbyO9KSUqwLD1rcg4puUQQRIkYBJr52Np5U8CmDv6ipuSL6JLhefoAZBXOS1xmF9bLeP/exec';
+const APP_VERSION = '2.0.0';
 const SYNC_MS = 30000;
 
 /* ===== 本機儲存 ===== */
@@ -229,13 +233,18 @@ const idb = {
   async del(k) { delete mem[k]; try { await this.tx('readwrite', s => s.delete(k)); } catch (e) {} },
 };
 
-let auth = store.get('auth', null);         // {token, me, unlocked}
-let D = store.get('data', null);            // {trip, members, categories, templates, cards, records:{id:rec}}
-let outbox = store.get('outbox', []);       // 待上傳的動作
-let lastSync = store.get('lastSync', 0);
+let auth = store.get('session', null);      // {token, me, name, admin, unlocked}
+let trips = store.get('trips', []);         // 我的旅程（公版回傳）
+let cur = null, API = '';                   // 目前打開的旅程與它的伺服器網址
+let D = null;                               // 目前旅程的資料 {trip, members, categories, templates, cards, records:{id:rec}}
+let outbox = [];                            // 目前旅程待上傳的動作
+let lastSync = 0;
 let net = { state: 'idle', msg: '' };       // idle | syncing | offline | error
-let tab = 'home', listFilter = 'all', F = null, C = null, memDel = null, cardDel = null, exportRes = null, busy = {};
-const saveData = () => store.set('data', D), saveOutbox = () => store.set('outbox', outbox);
+let tab = 'home', listFilter = 'all', F = null, C = null, exportRes = null, busy = {};
+const saveData = () => { if (cur) store.set('d.' + cur.id, D); }, saveOutbox = () => { if (cur) store.set('o.' + cur.id, outbox); };
+const saveSync = () => { if (cur) store.set('s.' + cur.id, lastSync); };
+const readOnly = () => !!(D && D.trip.status === 'ended' && !(auth && auth.admin));
+const isHub = () => !!(cur && cur.id === 'hub');
 
 /* ===== 小工具 ===== */
 const $ = s => document.querySelector(s);
@@ -263,17 +272,20 @@ const sorted = () => recs().sort((a, b) => sortKey(b) < sortKey(a) ? -1 : sortKe
 let tt; function toast(m, ms) { const t = $('#toast'); t.textContent = m; t.hidden = false; clearTimeout(tt); tt = setTimeout(() => t.hidden = true, ms || 2600); }
 
 /* ===== 後端 API ===== */
-async function api(action, body, ms) {
+async function api(action, body, ms, url) {
+  const target = url || API;
+  if (!target) { const x = new Error('沒有選擇旅程'); x.code = 'NO_TRIP'; throw x; }
   const ac = new AbortController(), timer = setTimeout(() => ac.abort(), ms || 25000);
   let j;
   try {
-    const r = await fetch(API, { method: 'POST', body: JSON.stringify(Object.assign({ action: action, token: auth && auth.token }, body || {})), signal: ac.signal, redirect: 'follow' });
+    const r = await fetch(target, { method: 'POST', body: JSON.stringify(Object.assign({ action: action, token: auth && auth.token }, body || {})), signal: ac.signal, redirect: 'follow' });
     j = await r.json();
   } catch (e) { const x = new Error('連不上伺服器'); x.code = 'NETWORK'; throw x; }
   finally { clearTimeout(timer); }
   if (!j.ok) {
     const e = new Error(j.message || j.error); e.code = j.error;
     if (e.code === 'AUTH') { onAuthLost(e.message); }
+    if (e.code === 'NOT_MEMBER' && target === API) { toast(e.message, 4000); toTrips(); }
     throw e;
   }
   return j;
@@ -281,9 +293,9 @@ async function api(action, body, ms) {
 const RETRY = { NETWORK: 1, SERVER_ERROR: 1, OCR_RATE_LIMIT: 1 };
 
 function onAuthLost(msg) {
-  auth = null; store.del('auth');
+  auth = null; store.del('session'); closeTripState();
   toast(msg || '請重新登入', 4000);
-  showLogin();
+  O = { page: 'login', name: '', pin: '', err: '', busy: false }; showOuter();
 }
 
 /* ===== 同步與離線佇列 ===== */
@@ -303,15 +315,17 @@ async function bootstrap() {
   j.records.forEach(r => { D.records[r.id] = r; });
   Object.assign(D.records, keepLocal);
   failed.forEach(r => { D.records[r.id] = r; });
-  auth.me = j.me; auth.unlocked = j.unlocked; store.set('auth', auth);
-  lastSync = j.serverTime; store.set('lastSync', lastSync);
+  auth.unlocked = !!j.unlocked; store.set('session', auth);
+  lastSync = j.serverTime; saveSync();
+  if (cur && cur.id !== 'hub') { cur.status = j.trip.status; cur.name = j.trip.name; replaceTrip(Object.assign(trips.find(t => t.id === cur.id) || { id: cur.id, url: cur.url }, { status: j.trip.status, name: j.trip.name })); }
   saveData();
 }
 
 let syncing = null;
 function sync(full) {
-  if (!auth) return Promise.resolve();
+  if (!auth || !cur) return Promise.resolve();
   if (syncing) return syncing;
+  const mine = cur;
   net.state = 'syncing'; renderStatus();
   syncing = (async () => {
     try {
@@ -321,14 +335,14 @@ function sync(full) {
         const j = await api('sync', { since: lastSync });
         D.trip = j.trip; D.members = j.members; D.hiddenBal = j.hiddenBal || {};
         j.records.forEach(applyServerRecord);
-        lastSync = j.serverTime; store.set('lastSync', lastSync); saveData();
+        lastSync = j.serverTime; saveSync(); saveData();
       }
       net = { state: 'idle', msg: '' };
     } catch (e) {
       net = e.code === 'NETWORK' ? { state: 'offline', msg: '' } : { state: 'error', msg: e.message };
     } finally {
-      syncing = null; renderStatus();
-      if (!F && !C && auth) render();
+      syncing = null;
+      if (cur === mine) { renderStatus(); if (!F && !C && auth && D) render(); }
     }
   })();
   return syncing;
@@ -498,8 +512,8 @@ function vHome() {
   <div><span class="lbl">筆數</span><span class="num mid">${recs().length}</span></div>
   <button class="pend ${pend ? 'on' : ''}" data-act="tab" data-v="list" data-f="pending"><span class="lbl">待確認</span><span class="num mid">${pend}</span></button></div>
   </section>
-  <section class="quick"><button class="qbtn primary" data-act="new">＋ 記一筆</button><button class="qbtn" data-act="ocr">📷 拍收據</button></section>
-  ${D.templates.length ? `<section><h2 class="h">快速模板</h2><div class="chips">${D.templates.map((t, i) => `<button class="chip" data-act="tpl" data-v="${i}">${esc(t.name)}</button>`).join('')}</div></section>` : ''}
+  ${readOnly() ? '<div class="info">這趟旅程已結束，只能查看。需要修改請找管理員。</div>' : `<section class="quick"><button class="qbtn primary" data-act="new">＋ 記一筆</button><button class="qbtn" data-act="ocr">📷 拍收據</button></section>`}
+  ${D.templates.length && !readOnly() ? `<section><h2 class="h">快速模板</h2><div class="chips">${D.templates.map((t, i) => `<button class="chip" data-act="tpl" data-v="${i}">${esc(t.name)}</button>`).join('')}</div></section>` : ''}
   <section><div class="h-row"><h2 class="h">最近紀錄</h2>${list.length ? '<button class="link" data-act="tab" data-v="list">看全部</button>' : ''}</div>
   <div class="list">${list.map(rowHTML).join('') || '<div class="empty">還沒有紀錄。點「記一筆」或「拍收據」開始記帳。</div>'}</div></section>`;
 }
@@ -576,7 +590,6 @@ function updShop() {
 }
 
 function vSettings() {
-  const used = id => recs().some(r => r.payer === id || (r.some || []).includes(id) || (r.custom && r.custom[id] != null));
   const tripS = unlocked() ? `<section class="panel"><h2 class="h" style="margin:0">旅程</h2>
   <div class="field"><label for="setName" class="note">旅程名稱</label><input class="inp" id="setName" value="${esc(D.trip.name)}"></div>
   <div class="row2"><div class="field"><label for="setCur" class="note">當地幣別</label><input class="inp" id="setCur" value="${esc(D.trip.currency)}" maxlength="3" autocapitalize="characters"></div>
@@ -585,21 +598,15 @@ function vSettings() {
   <div class="note">修改匯率後，所有台幣換算都會改用新匯率。</div></section>`
   : `<section class="panel"><h2 class="h" style="margin:0">旅程</h2><div class="kv"><span>${esc(D.trip.name)}</span><span class="num">1 ${esc(D.trip.currency)} = ${D.trip.rate} TWD</span></div></section>`;
   const membersS = `<section class="panel"><h2 class="h" style="margin:0">團員（${active().length}）</h2>
-  ${unlocked() ? `<div>${active().map(m => `<div class="memrow"><span>${esc(m.name)}${m.admin ? ' <em class="tag">管理員</em>' : ''}</span>
-    ${m.admin ? '' : memDel === m.id ? `<span class="row2" style="flex-wrap:nowrap"><button class="xbtn" data-act="mem-del-yes" data-v="${m.id}">確定刪除</button><button class="xbtn" style="color:var(--muted)" data-act="mem-del-no">取消</button></span>`
-    : `<button class="xbtn" data-act="mem-del" data-v="${m.id}" ${used(m.id) ? 'disabled' : ''}>${used(m.id) ? '已有紀錄' : '刪除'}</button>`}</div>`).join('')}</div>
-    <div class="row2"><input class="inp" id="newMem" placeholder="新增團員名字" maxlength="30"><button class="btn" style="flex:0 0 auto" data-act="add-mem" ${busy.mem ? 'disabled' : ''}>新增</button></div>
-    <div class="note">已有記帳紀錄的團員不能刪除，避免分帳金額對不上。</div>`
-  : `<div class="chips">${active().map(m => `<span class="chip sm">${esc(m.name)}</span>`).join('')}</div><div class="note">團員名單由管理員管理。</div>`}</section>`;
+  <div class="chips">${active().map(m => `<span class="chip sm">${esc(m.name)}${m.admin ? '・管理員' : ''}</span>`).join('')}</div>
+  <div class="note">團員名單由管理員在「我的旅程 → 管理」設定。</div></section>`;
   const expS = unlocked() ? `<section class="panel"><h2 class="h" style="margin:0">匯出</h2>
   <button class="btn ghost" data-act="export" ${busy.exp ? 'disabled' : ''}>${busy.exp ? '<span class="spin"></span> 產生中，約需 20 秒' : '匯出 Excel'}</button>
   ${exportRes ? `<div class="okay">匯出完成：<a class="link" href="${esc(exportRes.xlsxUrl)}" target="_blank" rel="noopener">下載 Excel</a>　<a class="link" href="${esc(exportRes.sheetUrl)}" target="_blank" rel="noopener">開啟試算表</a></div>` : ''}
-  <div class="note">內含明細、分帳結算、類別統計、信用卡回饋，檔案存在你的 Google 雲端硬碟「旅途記帳本_匯出」資料夾。</div></section>` : '';
-  const pendUp = outbox.length;
-  const meS = `<section class="panel"><h2 class="h" style="margin:0">我的身分</h2>
-  <div class="kv"><span>目前身分</span><b>${esc(member(auth.me).name)}${unlocked() ? '（管理員）' : ''}</b></div>
-  ${pendUp ? `<div class="alert" style="font-size:13px">還有 ${pendUp} 筆沒上傳，連上網路後才能切換身分</div>` : ''}
-  <button class="btn ghost" data-act="logout" ${pendUp ? 'disabled' : ''}>切換身分／登出</button>
+  <div class="note">內含明細、分帳結算、類別統計、信用卡回饋，以及你自己的個人消費。</div></section>` : '';
+  const meS = `<section class="panel"><h2 class="h" style="margin:0">我</h2>
+  <div class="kv"><span>帳號</span><b>${esc(auth.name)}${unlocked() ? '（管理員）' : ''}</b></div>
+  <button class="btn ghost" data-act="to-trips">‹ 回到我的旅程</button>
   <div class="kv"><span>版本 ${APP_VERSION}</span><span>${lastSync ? '最後同步 ' + new Date(lastSync).toLocaleTimeString('zh-TW', { hour12: false, hour: '2-digit', minute: '2-digit' }) : ''}</span></div></section>`;
   return tripS + membersS + expS + meS;
 }
@@ -619,9 +626,9 @@ function renderStatus() {
 function render() {
   if (!auth || !D) return;
   $('#app').hidden = false; $('#tabs').hidden = false;
-  $('#tripName').textContent = D.trip.name;
-  $('#whoLine').textContent = `我是 ${member(auth.me).name}${unlocked() ? '・管理員' : ''}`;
-  const tabs = [['home', '首頁'], ['list', '明細'], ['settle', '結算']].concat(unlocked() ? [['cards', '卡片']] : []).concat([['settings', '設定']]);
+  $('#tripName').textContent = '‹ ' + (isHub() ? '公版（範本卡片）' : D.trip.name);
+  $('#whoLine').textContent = isHub() ? '在這裡改的卡片，到各旅程「套用公版」後生效' : `${auth.name}${unlocked() ? '・管理員' : ''}${readOnly() ? '・已結束（唯讀）' : D.trip.status === 'ended' ? '・已結束' : ''}`;
+  const tabs = isHub() ? [['cards', '卡片']] : [['home', '首頁'], ['list', '明細'], ['settle', '結算']].concat(unlocked() ? [['cards', '卡片']] : []).concat([['settings', '設定']]);
   if (!tabs.find(t => t[0] === tab)) tab = 'home';
   $('#tabsIn').innerHTML = tabs.map(([k, l]) => `<button class="${tab === k ? 'on' : ''}" data-act="tab" data-v="${k}">${l}</button>`).join('');
   const keep = document.activeElement && document.activeElement.id;
@@ -631,46 +638,237 @@ function render() {
   renderStatus();
 }
 
-/* ===== 登入 ===== */
-let L = { step: 'pass', pass: '', members: [], who: null, err: '', busy: false };
-function showLogin() {
-  $('#app').hidden = true; $('#tabs').hidden = true; $('#sheet').hidden = true; F = null; C = null;
-  if (L.step !== 'who' && L.step !== 'pin') L.step = 'pass';
-  renderLogin();
+/* ===== 帳號登入、我的旅程、管理（公版） ===== */
+let O = { page: 'login', name: '', pin: '', err: '', busy: false, accounts: null, tempPin: null, edit: null, created: null, confirm: '' };
+const hubApi = (action, body, ms) => api(action, body, ms, HUB);
+const statusTag = s => s === 'ended' ? '<em class="tag">已結束</em>' : s === 'setup' ? '<em class="tag warn">設定中</em>' : '<em class="tag up">進行中</em>';
+const pendingOf = t => (store.get('o.' + t.id, []) || []).length;
+
+function showOuter(page) {
+  if (page) O.page = page;
+  $('#app').hidden = true; $('#tabs').hidden = true; $('#sheet').hidden = true; document.body.style.overflow = '';
+  F = null; C = null;
+  renderOuter();
 }
-function renderLogin() {
+function renderOuter() {
   const el = $('#login'); el.hidden = false;
+  const btn = (act, label, cls) => `<button class="btn ${cls || ''}" data-act="${act}" ${O.busy ? 'disabled' : ''}>${O.busy ? '<span class="spin"></span> 連線中' : label}</button>`;
+  const hint = `<div class="hint">${esc(O.err)}</div>`;
+  const back = `<button class="link" data-act="o-trips" style="align-self:flex-start">‹ 我的旅程</button>`;
   let h = '';
-  const btn = (act, label) => `<button class="btn" data-act="${act}" ${L.busy ? 'disabled' : ''}>${L.busy ? '<span class="spin"></span> 連線中' : label}</button>`;
-  if (L.step === 'pass') h = `<div class="brand">旅途記帳本</div><div class="note">輸入團體通行碼加入這趟旅程</div><div class="info">💡 提示：通行碼為出發日期（MMDD）</div>
-    <div class="field"><label for="pc" class="note">團體通行碼</label><input class="inp pin" id="pc" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="12" autocomplete="off" value="${esc(L.pass)}"></div>
-    ${btn('login-pass', '進入')}<div class="hint">${esc(L.err)}</div>`;
-  if (L.step === 'who') h = `<div class="brand">你是誰？</div><div class="note">選一次就好，這支手機會記住</div>
-    <div class="who-grid">${L.members.map(m => `<button data-act="login-who" data-v="${esc(m.id)}" ${L.busy ? 'disabled' : ''}><span>${esc(m.name)}</span>${m.admin ? '<span class="tag">PIN</span>' : ''}</button>`).join('')}</div>
-    <div class="hint">${esc(L.err)}</div><button class="link" data-act="login-back">重新輸入通行碼</button>`;
-  if (L.step === 'pin') { const m = L.members.find(x => x.id === L.who) || {};
-    h = `<div class="brand">嗨，${esc(m.name)}</div><div class="note">輸入 PIN 解鎖信用卡與管理功能</div>
-    <input class="inp pin" id="pinIn" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="12" autocomplete="off" aria-label="PIN">
-    ${btn('login-pin', '解鎖')}<button class="btn ghost" data-act="login-skip" ${L.busy ? 'disabled' : ''}>先以一般成員使用</button>
-    <div class="hint">${esc(L.err)}</div><button class="link" data-act="login-back-who">選錯人了</button>`; }
+  if (!HUB) h = `<div class="brand">旅途記帳本</div><div class="alert">還沒設定公版網址：請在 GitHub 的 config.js 填入公版的 /exec 網址。</div>`;
+  else if (O.page === 'login') h = `<div class="brand">旅途記帳本</div><div class="note">用你的帳號和 PIN 登入</div>
+    <div class="field"><label for="lgName" class="note">帳號（名稱）</label><input class="inp" id="lgName" autocomplete="username" autocapitalize="off" value="${esc(O.name)}"></div>
+    <div class="field"><label for="lgPin" class="note">PIN（6 位數字）</label><input class="inp pin" id="lgPin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="current-password"></div>
+    ${btn('o-login', '登入')}${hint}<div class="note">忘記 PIN 請找管理員重設。</div>`;
+  else if (O.page === 'setpin') h = `${O.forced ? '' : back}<div class="brand">${O.forced ? '設定你的 PIN' : '更改 PIN'}</div>
+    <div class="note">${O.forced ? '第一次登入（或 PIN 剛被重設），請設定只有你知道的 6 位數 PIN。' : '輸入目前的 PIN 和新的 PIN。'}</div>
+    ${O.forced ? '' : `<div class="field"><label for="spOld" class="note">目前的 PIN</label><input class="inp pin" id="spOld" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6"></div>`}
+    <div class="field"><label for="spNew" class="note">新的 PIN（6 位數字）</label><input class="inp pin" id="spNew" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="new-password"></div>
+    <div class="field"><label for="spNew2" class="note">再輸入一次</label><input class="inp pin" id="spNew2" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="new-password"></div>
+    ${btn('o-setpin', '儲存 PIN')}${hint}`;
+  else if (O.page === 'trips') {
+    const list = trips.filter(t => auth.admin || t.status !== 'setup');
+    h = `<div class="h-row"><div class="brand">我的旅程</div><button class="link" data-act="o-refresh">${O.busy ? '<span class="spin"></span>' : '重新整理'}</button></div>
+    <div class="note">你好，${esc(auth.name)}${auth.admin ? '（管理員）' : ''}</div>${hint}
+    <section class="list">${list.map(t => `<div class="row" style="grid-template-columns:minmax(0,1fr) auto">
+      <button class="rmid" style="background:none;border:0;text-align:left;padding:0" data-act="o-open" data-v="${esc(t.id)}" ${t.url ? '' : 'disabled'}>
+        <span class="rt">${esc(t.name)}${statusTag(t.status)}${pendingOf(t) ? `<em class="tag warn">${pendingOf(t)} 筆待上傳</em>` : ''}</span>
+        <span class="rs">${esc(t.start || '')}${t.currency ? '・' + esc(t.currency) : ''}${auth.admin && t.members ? '・' + t.members.length + ' 人' : ''}${t.status === 'ended' && !auth.admin ? '・只能查看' : ''}</span></button>
+      ${auth.admin ? `<button class="link" data-act="o-trip-admin" data-v="${esc(t.id)}">管理</button>` : '<span class="rs">›</span>'}</div>`).join('') || '<div class="empty">還沒有你的旅程。請管理員把你加入旅程。</div>'}</section>
+    ${auth.admin ? `<section class="panel"><h2 class="h" style="margin:0">管理</h2>
+      <button class="btn ghost" data-act="o-open-hub">⚙️ 公版：編輯範本卡片</button>
+      <div class="row2"><button class="btn ghost" data-act="o-accounts">帳號管理</button><button class="btn ghost" data-act="o-new-trip">＋ 新增旅程</button></div>
+      <button class="link" data-act="o-existing" style="align-self:flex-start">加入既有旅程（貼上網址）</button>
+      <div class="note">類別與快速模板請在公版 Sheet 修改；修改後到各旅程的「管理 → 套用公版」更新。</div></section>` : ''}
+    <div class="row2"><button class="btn ghost" data-act="o-chpin">更改 PIN</button><button class="btn ghost" data-act="o-logout">登出</button></div>
+    <div class="note">版本 ${APP_VERSION}</div>`;
+  }
+  else if (O.page === 'accounts') {
+    const accs = O.accounts || [];
+    h = `${back}<div class="brand">帳號管理</div>${hint}
+    ${O.tempPin ? `<div class="okay">${esc(O.tempPin.name)} 的臨時 PIN：<b class="num" style="font-size:22px;letter-spacing:.1em">${esc(O.tempPin.pin)}</b><br><span style="font-weight:400">只顯示這一次，請傳給本人；他第一次登入會被要求改成自己的 PIN。</span>
+      <div style="margin-top:6px"><button class="chip sm" data-act="o-copy" data-v="${esc(O.tempPin.name + ' 的記帳 App 臨時 PIN：' + O.tempPin.pin)}">複製訊息</button></div></div>` : ''}
+    <section class="list">${accs.map(a => `<div class="row" style="grid-template-columns:minmax(0,1fr) auto;align-items:start">
+      <span class="rmid"><span class="rt">${esc(a.name)}${a.admin ? '<em class="tag">管理員</em>' : ''}${!a.active ? '<em class="tag warn">停用</em>' : ''}${a.locked ? '<em class="tag warn">鎖定中</em>' : ''}${a.mustChange && a.active ? '<em class="tag up">待設定 PIN</em>' : ''}</span></span>
+      <span class="row2" style="flex-wrap:wrap;justify-content:flex-end;gap:6px">
+        ${O.confirm === 'reset:' + a.id ? `<button class="xbtn" data-act="o-reset-yes" data-v="${a.id}">確定重設</button><button class="xbtn" style="color:var(--muted)" data-act="o-cancel">取消</button>` : `<button class="xbtn" style="color:var(--accent)" data-act="o-reset" data-v="${a.id}">重設 PIN</button>`}
+        ${a.id === auth.me ? '' : O.confirm === 'active:' + a.id ? `<button class="xbtn" data-act="o-active-yes" data-v="${a.id}">確定${a.active ? '停用' : '啟用'}</button><button class="xbtn" style="color:var(--muted)" data-act="o-cancel">取消</button>`
+          : `<button class="xbtn" data-act="o-active" data-v="${a.id}">${a.active ? '停用' : '啟用'}</button>`}
+        ${a.id === auth.me ? '' : `<button class="xbtn" style="color:var(--muted)" data-act="o-admin" data-v="${a.id}">${a.admin ? '取消管理員' : '設為管理員'}</button>`}
+      </span></div>`).join('') || '<div class="empty"><span class="spin"></span></div>'}</section>
+    <section class="panel"><h2 class="h" style="margin:0">新增帳號</h2>
+      <input class="inp" id="naName" placeholder="名稱，例如 小明（不能重複）" maxlength="30">
+      <label class="unc plain" style="align-self:flex-start"><input type="checkbox" id="naAdmin">管理員</label>
+      ${btn('o-add-acc', '新增並產生臨時 PIN')}</section>
+    <div class="note">停用的帳號不能登入，也會從所有旅程移除；他記過的帳會保留。</div>`;
+  }
+  else if (O.page === 'trip-admin') {
+    const t = trips.find(x => x.id === O.edit) || {};
+    const accs = (O.accounts || []).filter(a => a.active);
+    const sel = O.sel || [];
+    h = `${back}<div class="brand">${esc(t.name || '')}</div><div class="note">${statusTag(t.status)} ${esc(t.start || '')}${t.currency ? '・' + esc(t.currency) : ''}</div>${hint}
+    ${t.status === 'setup' || !t.url ? `<section class="panel"><h2 class="h" style="margin:0">完成設定（需要電腦）</h2>
+      <ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px">
+      <li>打開這趟旅程的 Sheet${t.sheetUrl ? `：<a class="link" href="${esc(t.sheetUrl)}" target="_blank" rel="noopener">開啟 Sheet</a>` : ''}</li>
+      <li>「擴充功能 → Apps Script」，上方選 <b>setup</b> 按執行並授權</li>
+      <li>「部署 → 新增部署作業」→ 網頁應用程式、執行身分「我」、存取權「所有人」→ 部署</li>
+      <li>複製 /exec 網址，貼到下面</li></ol>
+      <input class="inp" id="taUrl" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(t.url || '')}">
+      ${btn('o-set-url', '儲存網址並連線')}</section>` : ''}
+    <section class="panel"><h2 class="h" style="margin:0">團員（${sel.length}）</h2>
+      <div class="chips">${accs.map(a => `<button class="chip ${sel.includes(a.id) ? 'on' : ''}" data-act="o-sel" data-v="${a.id}">${esc(a.name)}</button>`).join('') || '<span class="spin"></span>'}</div>
+      ${btn('o-save-members', '儲存團員')}<div class="note">被移除的人看不到這趟旅程；他記過的帳會保留。</div></section>
+    ${t.url ? `<section class="panel"><h2 class="h" style="margin:0">狀態</h2>
+      <div class="seg">${[['active', '進行中'], ['ended', '已結束（團員唯讀）']].map(([k, l]) => `<button class="${t.status === k ? 'on' : ''}" data-act="o-status" data-v="${k}" ${O.busy ? 'disabled' : ''}>${l}</button>`).join('')}</div>
+      <div class="note">已結束：團員只能查看；你和其他管理員仍可修改。隨時可以改回進行中。</div></section>
+    <section class="panel"><h2 class="h" style="margin:0">套用公版</h2>
+      <div class="note">把公版的類別、快速模板、信用卡更新到這趟旅程；記帳資料不會變動，這趟自己加的卡片會保留。</div>
+      ${O.confirm === 'apply' ? `<div class="row2">${btn('o-apply-yes', '確定套用')}<button class="btn ghost" data-act="o-cancel">取消</button></div>` : `<button class="btn ghost" data-act="o-apply">套用公版</button>`}</section>` : ''}
+    <section class="panel"><h2 class="h" style="margin:0">其他</h2>
+      ${t.sheetUrl ? `<a class="link" href="${esc(t.sheetUrl)}" target="_blank" rel="noopener">開啟這趟的 Google Sheet</a>` : ''}
+      ${t.url && t.status !== 'setup' ? `<button class="link" data-act="o-change-url" style="align-self:flex-start">更換網址</button>` : ''}
+      ${O.confirm === 'remove' ? `<div class="row2"><button class="btn danger" data-act="o-remove-yes">從目錄移除</button><button class="btn ghost" data-act="o-cancel">取消</button></div><div class="note">只會從清單移除，不會刪除這趟的 Sheet 和資料。</div>`
+        : `<button class="link" style="color:var(--seal);align-self:flex-start" data-act="o-remove">從目錄移除</button>`}</section>`;
+  }
+  else if (O.page === 'new-trip') {
+    const accs = (O.accounts || []).filter(a => a.active), sel = O.sel || [];
+    h = `${back}<div class="brand">新增旅程</div>${hint}
+    <div class="field"><label for="ntName" class="note">旅程名稱</label><input class="inp" id="ntName" placeholder="例如 2027 名古屋" value="${esc(O.nt.name)}"></div>
+    <div class="row2"><div class="field"><label for="ntCur" class="note">當地幣別</label><input class="inp" id="ntCur" value="${esc(O.nt.currency)}" maxlength="3" autocapitalize="characters"></div>
+    <div class="field"><label for="ntRate" class="note">1 單位 = ? TWD</label><input class="inp num" id="ntRate" inputmode="decimal" value="${esc(O.nt.rate)}"></div></div>
+    <div class="field"><label for="ntStart" class="note">出發日期</label><input class="inp" type="date" id="ntStart" value="${esc(O.nt.start)}"></div>
+    <div class="field"><span class="note">團員</span><div class="chips">${accs.map(a => `<button class="chip ${sel.includes(a.id) ? 'on' : ''}" data-act="o-sel" data-v="${a.id}">${esc(a.name)}</button>`).join('') || '<span class="spin"></span>'}</div></div>
+    ${btn('o-create', '建立旅程')}<div class="note">會複製公版（類別、模板、卡片、程式）成一份新的 Sheet，之後需要用電腦部署一次。</div>`;
+  }
+  else if (O.page === 'existing') h = `${back}<div class="brand">加入既有旅程</div>${hint}
+    <div class="note">已經部署好、並在 Apps Script 執行過 setup（CONFIG 填了公版的 hubSheetId）的旅程，貼上它的 /exec 網址。團員會沿用旅程裡的名單。</div>
+    <input class="inp" id="exUrl" placeholder="https://script.google.com/macros/s/…/exec">
+    <div class="field"><label for="exStart" class="note">出發日期（排序用，選填）</label><input class="inp" type="date" id="exStart"></div>
+    ${btn('o-add-existing', '加入')}`;
+  // 重新畫面時保留已輸入的內容（例如 PIN 打錯一次不用全部重打）
+  const keep = {};
+  if (el.dataset.page === O.page) el.querySelectorAll('input').forEach(i => { if (i.id) keep[i.id] = i.type === 'checkbox' ? i.checked : i.value; });
   el.innerHTML = `<div class="login-in">${h}</div>`;
+  el.dataset.page = O.page;
+  Object.keys(keep).forEach(id => { const i = document.getElementById(id); if (!i) return; if (i.type === 'checkbox') i.checked = keep[id]; else if (!i.value) i.value = keep[id]; });
 }
-async function doLogin(body, next) {
-  L.busy = true; L.err = ''; renderLogin();
-  try {
-    const j = await api('login', body);
-    L.busy = false;
-    if (next) { next(j); return; }
-    auth = { token: j.token, me: j.me, unlocked: j.unlocked }; store.set('auth', auth);
-    if (D && D._owner && D._owner !== j.me) D = null;
-    await bootstrap(); D._owner = auth.me; saveData();
-    $('#login').hidden = true; L = { step: 'pass', pass: '', members: [], who: null, err: '', busy: false };
-    tab = 'home'; render(); sync();
-    toast(auth.unlocked ? '已解鎖管理員功能' : '歡迎，' + member(auth.me).name);
-  } catch (e) {
-    L.busy = false; L.err = e.code === 'NETWORK' ? '連不上伺服器，請確認網路後再試' : e.message; renderLogin();
+
+function setSession(j) {
+  auth = { token: j.token, me: j.me, name: j.name, admin: !!j.admin, unlocked: !!j.admin };
+  store.set('session', auth);
+}
+async function loadTrips(quiet) {
+  try { const j = await hubApi('myTrips'); trips = j.trips; store.set('trips', trips); auth.admin = !!j.admin; auth.unlocked = auth.admin; store.set('session', auth); O.err = ''; }
+  catch (e) { if (!quiet) O.err = e.code === 'NETWORK' ? '目前沒有網路，顯示上次的清單' : e.message; }
+}
+async function loadAccounts() {
+  try { O.accounts = (await hubApi('listAccounts')).accounts; } catch (e) { O.err = e.message; }
+}
+async function oRun(fn) {
+  O.busy = true; O.err = ''; renderOuter();
+  try { await fn(); } catch (e) { O.err = e.code === 'NETWORK' ? '連不上伺服器，請確認網路後再試' : e.message; }
+  O.busy = false; if (!cur) renderOuter();
+}
+
+function openTrip(t) {
+  closeTripState();
+  cur = t; store.set('curTrip', t); API = t.url;
+  D = store.get('d.' + t.id, null); outbox = store.get('o.' + t.id, []) || []; lastSync = store.get('s.' + t.id, 0);
+  // 舊版（單一旅程）沒上傳的紀錄，搬到對應的旅程
+  const legacy = store.get('outbox', null);
+  if (legacy && legacy.length && t.url === LEGACY_API) { outbox = legacy.concat(outbox); saveOutbox(); store.del('outbox'); }
+  net = { state: 'idle', msg: '' }; tab = t.id === 'hub' ? 'cards' : 'home'; listFilter = 'all'; exportRes = null;
+  $('#login').hidden = true;
+  if (D) { render(); sync(true); }
+  else {
+    $('#login').hidden = false; $('#login').innerHTML = '<div class="login-in"><div class="brand">' + esc(t.name) + '</div><div class="note"><span class="spin"></span> 載入中…</div></div>';
+    sync(true).then(() => {
+      if (cur !== t) return;
+      if (D) { $('#login').hidden = true; render(); }
+      else { O.err = net.state === 'offline' ? '第一次打開這趟旅程需要網路' : (net.msg || '無法載入這趟旅程'); showOuter('trips'); }
+    });
   }
 }
+function closeTripState() { cur = null; API = ''; D = null; outbox = []; lastSync = 0; store.del('curTrip'); }
+function toTrips() { closeTripState(); O.err = ''; showOuter('trips'); oRun(() => loadTrips()); }
+function allPending() { return trips.reduce((n, t) => n + pendingOf(t), 0) + (cur ? outbox.length : 0); }
+
+async function oClick(a, v, b) {
+  switch (a) {
+    case 'o-login': {
+      O.name = $('#lgName').value.trim(); O.pin = $('#lgPin').value.trim();
+      if (!O.name || !O.pin) { O.err = '請輸入帳號和 PIN'; renderOuter(); return; }
+      await oRun(async () => {
+        const j = await hubApi('login', { name: O.name, pin: O.pin });
+        if (j.mustChange) { O.forced = true; O.page = 'setpin'; return; }
+        setSession(j); O.pin = ''; O.page = 'trips'; await loadTrips();
+        const last = store.get('lastTripId', null), t = trips.find(x => x.id === last && x.url);
+        if (t) { O.busy = false; openTrip(t); }
+      });
+      return;
+    }
+    case 'o-chpin': O.forced = false; O.err = ''; showOuter('setpin'); return;
+    case 'o-setpin': {
+      const np = $('#spNew').value.trim(), np2 = $('#spNew2').value.trim(), old = O.forced ? O.pin : $('#spOld').value.trim();
+      if (!/^\d{6}$/.test(np)) { O.err = '新的 PIN 要是 6 位數字'; renderOuter(); return; }
+      if (np !== np2) { O.err = '兩次輸入的 PIN 不一樣'; renderOuter(); return; }
+      await oRun(async () => {
+        const j = await hubApi('setPin', { name: O.forced ? O.name : auth.name, pin: old, newPin: np });
+        setSession(j); O.pin = ''; O.forced = false; O.page = 'trips'; toast('PIN 已更新'); await loadTrips();
+      });
+      return;
+    }
+    case 'o-logout':
+      if (allPending()) { O.err = '還有資料沒上傳，請連上網路、打開那趟旅程同步後再登出'; renderOuter(); return; }
+      trips.forEach(t => { store.del('d.' + t.id); store.del('s.' + t.id); store.del('o.' + t.id); });
+      store.del('d.hub'); store.del('s.hub'); store.del('session'); store.del('trips'); store.del('curTrip'); store.del('lastTripId');
+      auth = null; trips = []; O = { page: 'login', name: '', pin: '', err: '', busy: false }; renderOuter(); return;
+    case 'o-refresh': oRun(() => loadTrips()); return;
+    case 'o-trips': O.err = ''; O.tempPin = null; O.confirm = ''; showOuter('trips'); oRun(() => loadTrips(true)); return;
+    case 'o-open': { const t = trips.find(x => x.id === v); if (t && t.url) { store.set('lastTripId', t.id); openTrip(t); } return; }
+    case 'o-open-hub': openTrip({ id: 'hub', name: '公版', url: HUB, status: 'active' }); return;
+    case 'o-accounts': O.err = ''; O.tempPin = null; O.confirm = ''; O.accounts = null; showOuter('accounts'); oRun(loadAccounts); return;
+    case 'o-copy': try { await navigator.clipboard.writeText(v); toast('已複製'); } catch (e) { toast('請手動選取文字複製'); } return;
+    case 'o-cancel': O.confirm = ''; renderOuter(); return;
+    case 'o-reset': O.confirm = 'reset:' + v; renderOuter(); return;
+    case 'o-reset-yes': O.confirm = ''; await oRun(async () => { const j = await hubApi('resetPin', { id: v }); O.tempPin = { name: j.account.name, pin: j.tempPin }; await loadAccounts(); }); return;
+    case 'o-active': O.confirm = 'active:' + v; renderOuter(); return;
+    case 'o-active-yes': { O.confirm = ''; const a = O.accounts.find(x => x.id === v);
+      await oRun(async () => { const j = await hubApi('setAccount', { id: v, active: !a.active }); if (j.warnings && j.warnings.length) O.err = '部分旅程沒有同步成功：' + j.warnings.join('；'); await loadAccounts(); }); return; }
+    case 'o-admin': { const a = O.accounts.find(x => x.id === v); await oRun(async () => { await hubApi('setAccount', { id: v, admin: !a.admin }); await loadAccounts(); }); return; }
+    case 'o-add-acc': { const n = $('#naName').value.trim(), ad = $('#naAdmin').checked; if (!n) { O.err = '請輸入名稱'; renderOuter(); return; }
+      await oRun(async () => { const j = await hubApi('addAccount', { name: n, admin: ad }); O.tempPin = { name: j.account.name, pin: j.tempPin }; await loadAccounts(); }); return; }
+    case 'o-trip-admin': { const t = trips.find(x => x.id === v); O.edit = v; O.sel = (t.members || []).slice(); O.err = ''; O.confirm = ''; O.accounts = O.accounts || null; showOuter('trip-admin'); if (!O.accounts) oRun(loadAccounts); return; }
+    case 'o-sel': O.sel = O.sel.includes(v) ? O.sel.filter(x => x !== v) : O.sel.concat(v); renderOuter(); return;
+    case 'o-save-members': await oRun(async () => { const j = await hubApi('setTripMembers', { id: O.edit, members: O.sel }); replaceTrip(j.trip); toast('團員已更新'); }); return;
+    case 'o-status': await oRun(async () => { const j = await hubApi('setTripStatus', { id: O.edit, status: v }); replaceTrip(j.trip); toast(v === 'ended' ? '已設為結束，團員只能查看' : '已恢復進行中'); }); return;
+    case 'o-apply': O.confirm = 'apply'; renderOuter(); return;
+    case 'o-apply-yes': O.confirm = ''; await oRun(async () => { await hubApi('applyTemplateTo', { id: O.edit }, 60000); toast('已套用公版'); }); return;
+    case 'o-set-url': { const url = $('#taUrl').value.trim(); await oRun(async () => { const j = await hubApi('setTripUrl', { id: O.edit, url: url }, 60000); replaceTrip(j.trip); toast('已連線，團員現在看得到這趟旅程'); }); return; }
+    case 'o-change-url': { const t = trips.find(x => x.id === O.edit); t.status = 'setup'; renderOuter(); return; }
+    case 'o-remove': O.confirm = 'remove'; renderOuter(); return;
+    case 'o-remove-yes': O.confirm = ''; await oRun(async () => { await hubApi('removeTrip', { id: O.edit }); trips = trips.filter(t => t.id !== O.edit); store.set('trips', trips); O.page = 'trips'; }); return;
+    case 'o-new-trip': O.nt = { name: '', currency: 'JPY', rate: '0.21', start: '' }; O.sel = [auth.me]; O.err = ''; showOuter('new-trip'); if (!O.accounts) oRun(loadAccounts); return;
+    case 'o-create': {
+      O.nt = { name: $('#ntName').value.trim(), currency: $('#ntCur').value.trim().toUpperCase(), rate: $('#ntRate').value.trim(), start: $('#ntStart').value };
+      if (!O.nt.name) { O.err = '請輸入旅程名稱'; renderOuter(); return; }
+      if (!/^[A-Z]{3}$/.test(O.nt.currency)) { O.err = '幣別請用 3 個英文字母，例如 JPY、KRW'; renderOuter(); return; }
+      if (!(num(O.nt.rate) > 0)) { O.err = '匯率要大於 0'; renderOuter(); return; }
+      await oRun(async () => {
+        const j = await hubApi('createTrip', Object.assign({}, O.nt, { rate: num(O.nt.rate), members: O.sel }), 90000);
+        trips.push(j.trip); store.set('trips', trips); O.edit = j.trip.id; O.sel = j.trip.members.slice(); O.page = 'trip-admin';
+        toast('已建立，請照步驟完成部署', 4000);
+      });
+      return;
+    }
+    case 'o-existing': O.err = ''; showOuter('existing'); return;
+    case 'o-add-existing': { const url = $('#exUrl').value.trim(), st = $('#exStart').value;
+      await oRun(async () => { const j = await hubApi('addExistingTrip', { url: url, start: st }, 60000); trips.push(j.trip); store.set('trips', trips);
+        O.page = 'trips'; toast('已加入「' + j.trip.name + '」'); if (j.unknown && j.unknown.length) O.err = '這些團員沒有對應的帳號，沒有加入：' + j.unknown.join('、'); }); return; }
+  }
+}
+function replaceTrip(t) { const i = trips.findIndex(x => x.id === t.id); if (i >= 0) trips[i] = t; else trips.push(t); store.set('trips', trips); }
 
 /* ===== 記帳表單 ===== */
 function newForm(o) {
@@ -753,8 +951,8 @@ function renderForm() {
    <button class="filebtn" data-act="f-photo">${F.photoData || F.photoId ? '換一張' : '拍照或選截圖'}</button></div></div>
   ${F.id ? `<div class="log">${rec && rec.createdBy ? `<span>${esc(member(rec.createdBy).name)} 新增${rec.updatedBy && rec.rev > 1 ? `・最後由 ${esc(member(rec.updatedBy).name)} 修改` : ''}</span>` : ''}</div>
    ${F.confirmDel ? `<div class="panel"><b>確定刪除這筆？</b><div class="row2"><button class="btn danger" data-act="del-yes">刪除</button><button class="btn ghost" data-act="del-no">保留</button></div></div>`
-   : `<button class="btn ghost" style="color:var(--seal)" data-act="del">刪除這筆</button>`}` : ''}
-  <div class="sh-foot"><div class="hint" id="hint"></div><button class="btn" id="saveBtn" data-act="save">${F.id ? '儲存修改' : '儲存'}</button></div>
+   : readOnly() ? '' : `<button class="btn ghost" style="color:var(--seal)" data-act="del">刪除這筆</button>`}` : ''}
+  ${readOnly() ? '<div class="sh-foot"><div class="info">這趟旅程已結束，只能查看</div></div>' : `<div class="sh-foot"><div class="hint" id="hint"></div><button class="btn" id="saveBtn" data-act="save">${F.id ? '儲存修改' : '儲存'}</button></div>`}
   </div>`;
   updLive();
 }
@@ -780,7 +978,7 @@ function updLive() {
   if (cr && card) { const q = quote(card, F, amtT, F.id);
     cr.innerHTML = F.noBonus ? `只算基本回饋 ${card.base}%` : q.rule ? `這筆適用：<b>${esc(q.rule.name)} ${q.rule.rate}%</b>${q.left !== Infinity ? `（加碼剩 ${fmt(q.left, 'TWD')}）` : ''}${q.rule.note ? `<br>⚠ ${esc(q.rule.note)}` : ''}`
       : `這筆只有基本回饋 ${card.base}%${q.capped.length ? `（${esc(q.capped.join('、'))} 額度已滿）` : ''}。店名寫在「項目」或「備註」才會比對指定店家`; }
-  const msg = check(); $('#hint').textContent = msg; $('#saveBtn').disabled = !!msg;
+  const msg = check(); if ($('#hint')) { $('#hint').textContent = msg; $('#saveBtn').disabled = !!msg; }
 }
 async function doSave() {
   if (check()) return;
@@ -1009,8 +1207,8 @@ document.addEventListener('click', async e => {
     case 'tab': tab = v; listFilter = b.dataset.f || (b.closest('.tabs') ? listFilter : 'all'); render(); window.scrollTo(0, 0); break;
     case 'filter': listFilter = v; render(); break;
     case 'sync-now': sync(true); break;
-    case 'new': newForm(); focusAmt(); break;
-    case 'ocr': $('#ocrFile').click(); break;
+    case 'new': if (readOnly()) break; newForm(); focusAmt(); break;
+    case 'ocr': if (readOnly()) break; $('#ocrFile').click(); break;
     case 'tpl': { const t = D.templates[+v]; const c = D.categories.find(x => x.cat === t.cat);
       newForm({ cat: c ? c.cat : F && F.cat, sub: c && c.subs.some(s => s.sub === t.sub) ? t.sub : c && c.subs[0] ? c.subs[0].sub : '', item: t.item || '' }); focusAmt(); break; }
     case 'edit': editRec(v); break;
@@ -1034,7 +1232,7 @@ document.addEventListener('click', async e => {
     case 'f-photo': $('#photoFile').click(); break;
     case 'view-photo': viewPhoto(v); break;
     case 'close-viewer': $('#viewer').hidden = true; $('#viewer').innerHTML = ''; break;
-    case 'save': doSave(); break;
+    case 'save': if (readOnly()) break; doSave(); break;
     case 'del': F.confirmDel = true; renderForm(); break;
     case 'del-no': F.confirmDel = false; renderForm(); break;
     case 'del-yes': queueDelete(F.id); closeSheet(); toast('已刪除'); sync(); break;
@@ -1062,30 +1260,11 @@ document.addEventListener('click', async e => {
       try { const j = await api('setTrip', { name: name, currency: cur, rate: rate }); D.trip = j.trip; saveData(); toast('旅程設定已更新'); }
       catch (err) { toast(err.code === 'NETWORK' ? '需要網路才能修改' : err.message); }
       busy.trip = false; render(); break; }
-    case 'add-mem': { const n = $('#newMem').value.trim(); if (!n) break; busy.mem = true; render();
-      try { const j = await api('addMember', { name: n }); const i = D.members.findIndex(m => m.id === j.member.id); if (i >= 0) D.members[i] = j.member; else D.members.push(j.member); saveData(); toast('已新增 ' + n); }
-      catch (err) { toast(err.code === 'NETWORK' ? '需要網路才能新增團員' : err.message); }
-      busy.mem = false; render(); break; }
-    case 'mem-del': memDel = v; render(); break;
-    case 'mem-del-no': memDel = null; render(); break;
-    case 'mem-del-yes': { const n = member(v).name; memDel = null;
-      try { await api('removeMember', { id: v }); const m = D.members.find(x => x.id === v); if (m) m.active = false; saveData(); toast('已刪除 ' + n); }
-      catch (err) { toast(err.code === 'NETWORK' ? '需要網路才能刪除團員' : err.message); }
-      render(); break; }
     case 'export': busy.exp = true; exportRes = null; render();
       try { exportRes = await api('exportXlsx', {}, 180000); toast('匯出完成'); } catch (err) { toast(err.code === 'NETWORK' ? '需要網路才能匯出' : err.message, 4000); }
       busy.exp = false; render(); break;
-    case 'logout': if (outbox.length) break; auth = null; store.del('auth'); D = null; store.del('data'); store.del('lastSync'); lastSync = 0;
-      L = { step: 'pass', pass: '', members: [], who: null, err: '', busy: false }; showLogin(); break;
-    case 'login-pass': L.pass = $('#pc').value.trim(); if (!L.pass) break;
-      doLogin({ pass: L.pass }, j => { L.members = j.members; L.step = 'who'; renderLogin(); }); break;
-    case 'login-who': { const m = L.members.find(x => x.id === v);
-      if (m && m.admin) { L.who = v; L.step = 'pin'; L.err = ''; renderLogin(); const p = $('#pinIn'); if (p) p.focus(); }
-      else doLogin({ pass: L.pass, memberId: v }); break; }
-    case 'login-pin': doLogin({ pass: L.pass, memberId: L.who, pin: $('#pinIn').value.trim() }); break;
-    case 'login-skip': doLogin({ pass: L.pass, memberId: L.who }); break;
-    case 'login-back': L = { step: 'pass', pass: '', members: [], who: null, err: '', busy: false }; renderLogin(); break;
-    case 'login-back-who': L.step = 'who'; L.err = ''; renderLogin(); break;
+    case 'to-trips': if (F || C) break; toTrips(); break;
+    default: if (a.startsWith('o-')) oClick(a, v, b);
   }
 });
 document.addEventListener('input', e => {
@@ -1111,8 +1290,8 @@ document.addEventListener('change', e => {
 });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Enter') return;
-  if (e.target.id === 'pc') $('[data-act="login-pass"]').click();
-  if (e.target.id === 'pinIn') $('[data-act="login-pin"]').click();
+  if (e.target.id === 'lgPin' || e.target.id === 'lgName') $('[data-act="o-login"]').click();
+  if (e.target.id === 'spNew2') $('[data-act="o-setpin"]').click();
   if (e.target.id === 'amt') e.target.blur();
 });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
@@ -1122,10 +1301,14 @@ setInterval(() => { if (document.visibilityState === 'visible' && !F && !C) sync
 
 /* ===== 啟動 ===== */
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
-if (auth && D) { render(); sync(true); }   // 每次打開 App 都完整載入一次，Sheet 上改的類別、模板、清空的資料才會套用
-else if (auth) { $('#login').hidden = false; $('#login').innerHTML = '<div class="login-in"><div class="brand">旅途記帳本</div><div class="note"><span class="spin"></span> 載入中…</div></div>';
-  sync(true).then(() => { if (D) { $('#login').hidden = true; render(); } else if (auth) { $('#login').innerHTML = '<div class="login-in"><div class="brand">旅途記帳本</div><div class="alert">第一次開啟需要網路，請連上網路後重新整理</div></div>'; } }); }
-else showLogin();
+['auth', 'data', 'lastSync'].forEach(k => store.del(k));   // 舊版（通行碼登入）的資料
+if (!auth) showOuter('login');
+else {
+  const last = store.get('curTrip', null);
+  const t = last && (last.id === 'hub' ? (auth.admin ? last : null) : trips.find(x => x.id === last.id && x.url));
+  if (t) openTrip(t);
+  else { showOuter('trips'); oRun(() => loadTrips(true)); }
+}
 </script>
 </body>
 </html>

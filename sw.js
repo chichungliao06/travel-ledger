@@ -1,8 +1,8 @@
 // 旅途記帳本 service worker：讓 App 沒網路也能打開。
 // 只快取自己的網頁檔案；記帳資料走 Google Apps Script，不經過這裡。
 // 策略：有網路時一律抓最新版（所以更新 GitHub 上的檔案後，大家下次打開就是新版），沒網路才用快取。
-const CACHE = 'travel-ledger-v1';
-const FILES = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
+const CACHE = 'travel-ledger-v2';
+const FILES = ['./', './index.html', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));

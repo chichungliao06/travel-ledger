@@ -200,7 +200,7 @@ select.inp{-webkit-appearance:none;appearance:none;text-align:center;font-family
 'use strict';
 /* ===== 設定 ===== */
 const API = 'https://script.google.com/macros/s/AKfycbyO9KSUqwLD1rcg4puUQQRIkYBJr52Np5U8CmDv6ipuSL6JLhefoAZBXOS1xmF9bLeP/exec';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.1';
 const SYNC_MS = 30000;
 
 /* ===== 本機儲存 ===== */
@@ -299,7 +299,7 @@ async function bootstrap() {
   const keepLocal = {};
   outbox.forEach(o => { if (D && D.records[o.id]) keepLocal[o.id] = D.records[o.id]; });
   const failed = D ? recs().filter(r => r._err && !r.rev) : [];
-  D = { trip: j.trip, members: j.members, categories: j.categories, templates: j.templates, cards: j.cards, records: {} };
+  D = { trip: j.trip, members: j.members, categories: j.categories, templates: j.templates, cards: j.cards, records: {}, hiddenBal: j.hiddenBal || {} };
   j.records.forEach(r => { D.records[r.id] = r; });
   Object.assign(D.records, keepLocal);
   failed.forEach(r => { D.records[r.id] = r; });
@@ -319,7 +319,7 @@ function sync(full) {
       if (full || !D) await bootstrap();
       else {
         const j = await api('sync', { since: lastSync });
-        D.trip = j.trip; D.members = j.members;
+        D.trip = j.trip; D.members = j.members; D.hiddenBal = j.hiddenBal || {};
         j.records.forEach(applyServerRecord);
         lastSync = j.serverTime; store.set('lastSync', lastSync); saveData();
       }
@@ -411,6 +411,8 @@ function settle() {
     if (bal[r.payer]) bal[r.payer].paid += a;
     const sh = shares(r); for (const id in sh) if (bal[id]) bal[id].owe += toBase(sh[id], r.currency);
   });
+  // 自己看不到的分帳紀錄，伺服器只給每人加總，讓結算仍然正確
+  const hb = D.hiddenBal || {}; for (const id in hb) if (bal[id]) { bal[id].paid += hb[id].paid; bal[id].owe += hb[id].owe; }
   const shown = D.members.filter(m => m.active !== false || bal[m.id].paid || bal[m.id].owe);
   const L = shown.map(m => ({ id: m.id, net: Math.round(bal[m.id].paid - bal[m.id].owe) }));
   const cr = L.filter(x => x.net > 0).sort((a, b) => b.net - a.net), db = L.filter(x => x.net < 0).map(x => ({ id: x.id, net: -x.net })).sort((a, b) => b.net - a.net);
@@ -477,7 +479,7 @@ const splitLabel = r => ({ all: '全團均分', some: (r.some || []).length + '�
 
 function rowHTML(r) {
   const a = r.amount === '' || r.amount == null;
-  const tags = (isPending(r) ? '<em class="tag warn">待確認</em>' : '') + (r._err ? '<em class="tag warn">上傳失敗</em>' : r._pending ? '<em class="tag up">待上傳</em>' : '') + (r.photoId || r._localPhoto ? '<em class="tag">收據</em>' : '') + (r.split === 'none' ? '<em class="tag">🔒個人</em>' : '');
+  const tags = (isPending(r) ? '<em class="tag warn">待確認</em>' : '') + (r._err ? '<em class="tag warn">上傳失敗</em>' : r._pending ? '<em class="tag up">待上傳</em>' : '') + (r.photoId || r._localPhoto ? '<em class="tag">收據</em>' : '') + (r.split === 'none' ? '<em class="tag">🔒個人</em>' : r.split !== 'all' ? '<em class="tag">🔒相關的人</em>' : '');
   return `<button class="row" data-act="edit" data-v="${esc(r.id)}"><span class="ric" aria-hidden="true">${cat(r.cat).icon}</span>
   <span class="rmid"><span class="rt">${esc(r.item || '待補')}${tags}</span>
   <span class="rs">${r.time ? esc(r.time) + '・' : ''}${esc(member(r.payer).name)} 付・${esc(payLabel(r))}・${splitLabel(r)}</span></span>
@@ -485,12 +487,12 @@ function rowHTML(r) {
 }
 
 function vHome() {
-  const tot = recs().filter(r => r.split !== 'none').reduce((s, r) => s + toTWD(num(r.amount), r.currency), 0);
+  const tot = recs().filter(r => r.split === 'all').reduce((s, r) => s + toTWD(num(r.amount), r.currency), 0);
   const st = settle(), mine = st.bal[auth.me] ? st.bal[auth.me].owe * D.trip.rate : 0;
   const pend = recs().filter(isPending).length;
   const list = sorted().slice(0, 6);
   return `<section class="summary">
-  <div><div class="lbl">全團共同花費（不含個人）</div><div class="big num">${fmt(tot, 'TWD')}</div>
+  <div><div class="lbl">全團均分花費</div><div class="big num">${fmt(tot, 'TWD')}</div>
   <div class="sub num">≈ ${fmt(tot / D.trip.rate, D.trip.currency)}・匯率 1 ${esc(D.trip.currency)} = ${D.trip.rate} TWD</div></div>
   <div class="sum-row"><div><span class="lbl">我分攤</span><span class="num mid">${fmt(mine, 'TWD')}</span></div>
   <div><span class="lbl">筆數</span><span class="num mid">${recs().length}</span></div>
@@ -640,7 +642,7 @@ function renderLogin() {
   const el = $('#login'); el.hidden = false;
   let h = '';
   const btn = (act, label) => `<button class="btn" data-act="${act}" ${L.busy ? 'disabled' : ''}>${L.busy ? '<span class="spin"></span> 連線中' : label}</button>`;
-  if (L.step === 'pass') h = `<div class="brand">旅途記帳本</div><div class="note">輸入團體通行碼加入這趟旅程</div>
+  if (L.step === 'pass') h = `<div class="brand">旅途記帳本</div><div class="note">輸入團體通行碼加入這趟旅程</div><div class="info">💡 提示：通行碼為出發日期（MMDD）</div>
     <div class="field"><label for="pc" class="note">團體通行碼</label><input class="inp pin" id="pc" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="12" autocomplete="off" value="${esc(L.pass)}"></div>
     ${btn('login-pass', '進入')}<div class="hint">${esc(L.err)}</div>`;
   if (L.step === 'who') h = `<div class="brand">你是誰？</div><div class="note">選一次就好，這支手機會記住</div>
@@ -714,14 +716,14 @@ function renderForm() {
   }
   let split = '';
   if (F.split === 'none') split = '<div class="note">🔒 個人消費只有付款人和記帳的人看得到，其他團員（含管理員）都看不到</div>';
-  if (F.split === 'some') split = `<div class="note">點選要分攤的人，金額由他們平均分攤${F.some.length ? `（${F.some.length} 人，每人約 ${fmt(Math.floor(num(F.amount) / F.some.length), F.currency)}）` : ''}</div><div class="chips">${active().map(m => `<button class="chip ${F.some.includes(m.id) ? 'on' : ''}" data-act="f-mem" data-v="${m.id}">${esc(m.name)}</button>`).join('')}</div>`;
+  if (F.split === 'some') split = `<div class="note">點選要分攤的人，金額由他們平均分攤。🔒 只有付款人和被選到的人看得到${F.some.length ? `（${F.some.length} 人，每人約 ${fmt(Math.floor(num(F.amount) / F.some.length), F.currency)}）` : ''}</div><div class="chips">${active().map(m => `<button class="chip ${F.some.includes(m.id) ? 'on' : ''}" data-act="f-mem" data-v="${m.id}">${esc(m.name)}</button>`).join('')}</div>`;
   if (F.split === 'custom') { const sel = active().filter(m => F.customSel.includes(m.id));
     split = `<div class="chips">${active().map(m => `<button class="chip ${F.customSel.includes(m.id) ? 'on' : ''}" data-act="f-cu" data-v="${m.id}">${esc(m.name)}</button>`).join('')}</div>
     ${sel.length ? `<div class="panel" style="padding:10px">${sel.map(m => `<div class="cust"><label for="cu_${m.id}">${esc(m.name)}</label>
     <input class="inp" id="cu_${m.id}" data-cu="${m.id}" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="${esc(sym(F.currency).trim())}" value="${F.custom[m.id] != null ? esc(F.custom[m.id]) : ''}"></div>`).join('')}
     <div class="remain" id="remain"></div>
     <div class="row2"><button class="chip sm" data-act="f-rest" data-v="payer">剩餘由付款人負擔</button><button class="chip sm" data-act="f-rest" data-v="even">剩餘平均分給已選的人</button></div></div>`
-    : '<div class="note">先點選要分攤的人，再輸入各自的金額</div>'}`; }
+    : '<div class="note">先點選要分攤的人，再輸入各自的金額</div>'}<div class="note">🔒 只有付款人和被選到的人看得到</div>`; }
   const curs = [...new Set([D.trip.currency, 'TWD', F.currency])];
   const rec = F.id ? D.records[F.id] : null;
   $('#sheet').innerHTML = `<div class="sh-in">

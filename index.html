@@ -204,7 +204,7 @@ const CFG = window.TL_CONFIG || {};
 const HUB = CFG.hub || '';            // 公版（帳號、旅程目錄）的網址，寫在 config.js
 // 舊版（單一旅程）的網址：只用來把舊手機上還沒上傳的紀錄搬到東京這趟
 const LEGACY_API = 'https://script.google.com/macros/s/AKfycbyO9KSUqwLD1rcg4puUQQRIkYBJr52Np5U8CmDv6ipuSL6JLhefoAZBXOS1xmF9bLeP/exec';
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.0.2';
 const SYNC_MS = 30000;
 
 /* ===== 本機儲存 ===== */
@@ -657,10 +657,17 @@ function renderOuter() {
   const back = `<button class="link" data-act="o-trips" style="align-self:flex-start">‹ 我的旅程</button>`;
   let h = '';
   if (!HUB) h = `<div class="brand">旅途記帳本</div><div class="alert">還沒設定公版網址：請在 GitHub 的 config.js 填入公版的 /exec 網址。</div>`;
-  else if (O.page === 'login') h = `<div class="brand">旅途記帳本</div><div class="note">用你的帳號和 PIN 登入</div>
-    <div class="field"><label for="lgName" class="note">帳號（名稱）</label><input class="inp" id="lgName" autocomplete="username" autocapitalize="off" value="${esc(O.name)}"></div>
-    <div class="field"><label for="lgPin" class="note">PIN（6 位數字）</label><input class="inp pin" id="lgPin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="current-password"></div>
-    ${btn('o-login', '登入')}${hint}<div class="note">忘記 PIN 請找管理員重設。</div>`;
+  else if (O.page === 'login') {
+    if (!O.names && !O.namesLoading) loadNames();
+    if (!O.name) O.name = store.get('lastName', '');
+    const names = O.names || [];
+    h = `<div class="brand">旅途記帳本</div><div class="note">${O.name ? '輸入 PIN 登入' : '先點你的名字'}</div>
+    <div class="who-grid">${names.map(n => `<button data-act="o-pick" data-v="${esc(n)}" style="${O.name === n ? 'background:var(--accent);color:var(--accent-ink);border-color:var(--accent)' : ''}"><span>${esc(n)}</span></button>`).join('')}</div>
+    ${O.names ? (names.length ? '' : '<div class="note">目前沒有帳號</div>') : O.namesErr ? `<div class="alert">${esc(O.namesErr)}</div><button class="link" data-act="o-names-retry" style="align-self:flex-start">重試</button>` : '<div class="note"><span class="spin"></span> 載入名單中…</div>'}
+    <input id="lgName" type="hidden" value="${esc(O.name)}">
+    ${O.name ? `<div class="field"><label for="lgPin" class="note">${esc(O.name)} 的 PIN（6 位數字）</label><input class="inp pin" id="lgPin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="current-password"></div>
+    ${btn('o-login', '登入')}` : ''}${hint}<div class="note">名單裡沒有你，或忘記 PIN，請找管理員。</div>`;
+  }
   else if (O.page === 'setpin') h = `${O.forced ? '' : back}<div class="brand">${O.forced ? '設定你的 PIN' : '更改 PIN'}</div>
     <div class="note">${O.forced ? '第一次登入（或 PIN 剛被重設），請設定只有你知道的 6 位數 PIN。' : '輸入目前的 PIN 和新的 PIN。'}</div>
     ${O.forced ? '' : `<div class="field"><label for="spOld" class="note">目前的 PIN</label><input class="inp pin" id="spOld" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6"></div>`}
@@ -754,6 +761,13 @@ function renderOuter() {
   Object.keys(keep).forEach(id => { const i = document.getElementById(id); if (!i) return; if (i.type === 'checkbox') i.checked = keep[id]; else if (!i.value) i.value = keep[id]; });
 }
 
+async function loadNames() {
+  O.namesLoading = true; O.namesErr = '';
+  try { const j = await hubApi('listNames'); O.names = j.names; if (O.name && !O.names.includes(O.name)) O.name = ''; }
+  catch (e) { O.namesErr = e.code === 'NETWORK' ? '連不上伺服器，請確認網路' : e.message; }
+  O.namesLoading = false; if (O.page === 'login' && !cur) renderOuter();
+}
+
 function setSession(j) {
   auth = { token: j.token, me: j.me, name: j.name, admin: !!j.admin, unlocked: !!j.admin };
   store.set('session', auth);
@@ -802,12 +816,14 @@ async function oClick(a, v, b) {
       await oRun(async () => {
         const j = await hubApi('login', { name: O.name, pin: O.pin });
         if (j.mustChange) { O.forced = true; O.page = 'setpin'; return; }
-        setSession(j); O.pin = ''; O.page = 'trips'; await loadTrips();
+        setSession(j); store.set('lastName', O.name); O.pin = ''; O.page = 'trips'; await loadTrips();
         const last = store.get('lastTripId', null), t = trips.find(x => x.id === last && x.url);
         if (t) { O.busy = false; openTrip(t); }
       });
       return;
     }
+    case 'o-pick': O.name = v; O.err = ''; renderOuter(); { const p = $('#lgPin'); if (p) { p.value = ''; p.focus(); } } return;
+    case 'o-names-retry': O.names = null; loadNames(); renderOuter(); return;
     case 'o-chpin': O.forced = false; O.err = ''; showOuter('setpin'); return;
     case 'o-setpin': {
       const np = $('#spNew').value.trim(), np2 = $('#spNew2').value.trim(), old = O.forced ? O.pin : $('#spOld').value.trim();
@@ -823,7 +839,7 @@ async function oClick(a, v, b) {
       if (allPending()) { O.err = '還有資料沒上傳，請連上網路、打開那趟旅程同步後再登出'; renderOuter(); return; }
       trips.forEach(t => { store.del('d.' + t.id); store.del('s.' + t.id); store.del('o.' + t.id); });
       store.del('d.hub'); store.del('s.hub'); store.del('session'); store.del('trips'); store.del('curTrip'); store.del('lastTripId');
-      auth = null; trips = []; O = { page: 'login', name: '', pin: '', err: '', busy: false }; renderOuter(); return;
+      auth = null; trips = []; O = { page: 'login', name: '', pin: '', err: '', busy: false }; store.del('lastName'); renderOuter(); return;
     case 'o-refresh': oRun(() => loadTrips()); return;
     case 'o-trips': O.err = ''; O.tempPin = null; O.confirm = ''; showOuter('trips'); oRun(() => loadTrips(true)); return;
     case 'o-open': { const t = trips.find(x => x.id === v); if (t && t.url) { store.set('lastTripId', t.id); openTrip(t); } return; }
@@ -1049,7 +1065,7 @@ async function startOcr(file) {
     if (F !== myF) return;
     F.photoId = j.photoId; F.photoData = null;
     if (j.result) applyOcr(j.result);
-    else { F.ocrState = 'error'; F.ocrMsg = j.ocrError === 'OCR_RATE_LIMIT' ? '辨識次數暫時到上限，照片已保存，請手動填寫' : '這張收據辨識失敗，照片已保存，請手動填寫'; }
+    else { F.ocrState = 'error'; F.ocrMsg = j.ocrError === 'OCR_RATE_LIMIT' ? '辨識次數暫時到上限，照片已保存，請手動填寫' : '收據辨識失敗' + (j.ocrMessage ? '（' + j.ocrMessage + '）' : '') + '。照片已保存，請手動填寫'; }
   } catch (e) {
     if (F !== myF) return;
     F.ocrState = 'error';
@@ -1290,7 +1306,7 @@ document.addEventListener('change', e => {
 });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Enter') return;
-  if (e.target.id === 'lgPin' || e.target.id === 'lgName') $('[data-act="o-login"]').click();
+  if (e.target.id === 'lgPin') $('[data-act="o-login"]').click();
   if (e.target.id === 'spNew2') $('[data-act="o-setpin"]').click();
   if (e.target.id === 'amt') e.target.blur();
 });

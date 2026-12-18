@@ -204,7 +204,7 @@ const CFG = window.TL_CONFIG || {};
 const HUB = CFG.hub || '';            // 公版（帳號、旅程目錄）的網址，寫在 config.js
 // 舊版（單一旅程）的網址：只用來把舊手機上還沒上傳的紀錄搬到東京這趟
 const LEGACY_API = 'https://script.google.com/macros/s/AKfycbyO9KSUqwLD1rcg4puUQQRIkYBJr52Np5U8CmDv6ipuSL6JLhefoAZBXOS1xmF9bLeP/exec';
-const APP_VERSION = '2.0.2';
+const APP_VERSION = '2.0.4';
 const SYNC_MS = 30000;
 
 /* ===== 本機儲存 ===== */
@@ -697,18 +697,20 @@ function renderOuter() {
     ${O.tempPin ? `<div class="okay">${esc(O.tempPin.name)} 的臨時 PIN：<b class="num" style="font-size:22px;letter-spacing:.1em">${esc(O.tempPin.pin)}</b><br><span style="font-weight:400">只顯示這一次，請傳給本人；他第一次登入會被要求改成自己的 PIN。</span>
       <div style="margin-top:6px"><button class="chip sm" data-act="o-copy" data-v="${esc(O.tempPin.name + ' 的記帳 App 臨時 PIN：' + O.tempPin.pin)}">複製訊息</button></div></div>` : ''}
     <section class="list">${accs.map(a => `<div class="row" style="grid-template-columns:minmax(0,1fr) auto;align-items:start">
-      <span class="rmid"><span class="rt">${esc(a.name)}${a.admin ? '<em class="tag">管理員</em>' : ''}${!a.active ? '<em class="tag warn">停用</em>' : ''}${a.locked ? '<em class="tag warn">鎖定中</em>' : ''}${a.mustChange && a.active ? '<em class="tag up">待設定 PIN</em>' : ''}</span></span>
+      <span class="rmid">${O.confirm === 'rename:' + a.id ? `<span class="row2" style="flex-wrap:nowrap;gap:6px"><input class="inp" id="rnName" value="${esc(a.name)}" maxlength="30" style="padding:6px 8px;font-size:15px"><button class="xbtn" style="color:var(--accent)" data-act="o-rename-yes" data-v="${a.id}">儲存</button><button class="xbtn" style="color:var(--muted)" data-act="o-cancel">取消</button></span>` : ''}<span class="rt">${esc(a.name)}${a.admin ? '<em class="tag">管理員</em>' : ''}${!a.active ? '<em class="tag warn">停用</em>' : ''}${a.locked ? '<em class="tag warn">鎖定中</em>' : ''}${a.mustChange && a.active ? '<em class="tag up">待設定 PIN</em>' : ''}</span></span>
       <span class="row2" style="flex-wrap:wrap;justify-content:flex-end;gap:6px">
+        ${O.confirm === 'rename:' + a.id ? '' : `<button class="xbtn" style="color:var(--accent)" data-act="o-rename" data-v="${a.id}">改名</button>`}
         ${O.confirm === 'reset:' + a.id ? `<button class="xbtn" data-act="o-reset-yes" data-v="${a.id}">確定重設</button><button class="xbtn" style="color:var(--muted)" data-act="o-cancel">取消</button>` : `<button class="xbtn" style="color:var(--accent)" data-act="o-reset" data-v="${a.id}">重設 PIN</button>`}
         ${a.id === auth.me ? '' : O.confirm === 'active:' + a.id ? `<button class="xbtn" data-act="o-active-yes" data-v="${a.id}">確定${a.active ? '停用' : '啟用'}</button><button class="xbtn" style="color:var(--muted)" data-act="o-cancel">取消</button>`
           : `<button class="xbtn" data-act="o-active" data-v="${a.id}">${a.active ? '停用' : '啟用'}</button>`}
         ${a.id === auth.me ? '' : `<button class="xbtn" style="color:var(--muted)" data-act="o-admin" data-v="${a.id}">${a.admin ? '取消管理員' : '設為管理員'}</button>`}
+        ${a.active || a.id === auth.me ? '' : O.confirm === 'del:' + a.id ? `<button class="xbtn" style="background:var(--seal);color:#fff;border-color:var(--seal)" data-act="o-del-yes" data-v="${a.id}">確定永久刪除</button>` : `<button class="xbtn" data-act="o-del" data-v="${a.id}">刪除</button>`}
       </span></div>`).join('') || '<div class="empty"><span class="spin"></span></div>'}</section>
     <section class="panel"><h2 class="h" style="margin:0">新增帳號</h2>
       <input class="inp" id="naName" placeholder="名稱，例如 小明（不能重複）" maxlength="30">
       <label class="unc plain" style="align-self:flex-start"><input type="checkbox" id="naAdmin">管理員</label>
       ${btn('o-add-acc', '新增並產生臨時 PIN')}</section>
-    <div class="note">停用的帳號不能登入，也會從所有旅程移除；他記過的帳會保留。</div>`;
+    <div class="note">停用：不能登入，也會從所有旅程移除，記過的帳會保留。<br>刪除：只有已停用、而且在任何旅程都沒有記帳紀錄的帳號才能刪除，刪除後無法復原。</div>`;
   }
   else if (O.page === 'trip-admin') {
     const t = trips.find(x => x.id === O.edit) || {};
@@ -848,6 +850,15 @@ async function oClick(a, v, b) {
     case 'o-copy': try { await navigator.clipboard.writeText(v); toast('已複製'); } catch (e) { toast('請手動選取文字複製'); } return;
     case 'o-cancel': O.confirm = ''; renderOuter(); return;
     case 'o-reset': O.confirm = 'reset:' + v; renderOuter(); return;
+    case 'o-del': O.confirm = 'del:' + v; renderOuter(); return;
+    case 'o-del-yes': O.confirm = ''; await oRun(async () => { const j = await hubApi('deleteAccount', { id: v }, 60000); O.names = null; toast('已刪除 ' + j.name); await loadAccounts(); }); return;
+    case 'o-rename': O.confirm = 'rename:' + v; renderOuter(); { const i = $('#rnName'); if (i) { i.focus(); i.select(); } } return;
+    case 'o-rename-yes': { const n = $('#rnName').value.trim(); if (!n) { O.err = '請輸入名稱'; renderOuter(); return; }
+      O.confirm = '';
+      await oRun(async () => { const j = await hubApi('setAccount', { id: v, name: n });
+        if (v === auth.me) { auth.name = j.account.name; store.set('session', auth); store.set('lastName', j.account.name); }
+        O.names = null; if (j.warnings && j.warnings.length) O.err = '部分旅程沒有同步成功：' + j.warnings.join('；'); toast('已改名為 ' + j.account.name); await loadAccounts(); });
+      return; }
     case 'o-reset-yes': O.confirm = ''; await oRun(async () => { const j = await hubApi('resetPin', { id: v }); O.tempPin = { name: j.account.name, pin: j.tempPin }; await loadAccounts(); }); return;
     case 'o-active': O.confirm = 'active:' + v; renderOuter(); return;
     case 'o-active-yes': { O.confirm = ''; const a = O.accounts.find(x => x.id === v);
